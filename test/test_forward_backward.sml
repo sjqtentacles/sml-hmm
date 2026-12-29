@@ -138,6 +138,26 @@ struct
                  (Math.ln 0.5 + 200.0 * Math.ln 0.01 + 1000.0 * Math.ln 0.99,
                   H.backward (apart [0.5, 0.5]) late)
 
+      val () = Harness.section "forward and baum-welch keep states that underflow a real"
+      val () = checkApproxTol 1E~6 "forward keeps a state the earlier symbols disfavour"
+                 (Math.ln 0.5 + 200.0 * Math.ln 0.01 + 1000.0 * Math.ln 0.99,
+                  H.forward (apart [0.5, 0.5]) late)
+      (* The states never mix, so each one's emissions become the symbol
+         frequencies, and all of the weight goes to state 0. *)
+      val late1 = H.baumWelch (apart [0.5, 0.5]) [late] { iters = 1 }
+      val () = checkApproxTol tol "baumWelch: the state that wins in the end starts"
+                 (1.0, List.nth (H.init late1, 0))
+      val () = checkApproxTol tol "baumWelch: its emissions"
+                 (1.0 / 6.0, List.nth (List.nth (H.emit late1, 0), 0))
+      val () = checkApproxTol tol "baumWelch: the other state's emissions"
+                 (1.0 / 6.0, List.nth (List.nth (H.emit late1, 1), 0))
+      (* State 1 cannot start, yet explains the symbols 99^200 times better. *)
+      val only0 = H.baumWelch (apart [1.0, 0.0]) [zeros] { iters = 1 }
+      val () = checkApproxTol tol "baumWelch: an unreachable state does not overflow"
+                 (1.0, List.nth (List.nth (H.emit only0, 0), 0))
+      val () = checkApproxTol tol "baumWelch: nor does it gain weight"
+                 (0.0, List.nth (H.init only0, 1))
+
       val () = Harness.section "make rejects NaN and infinite probabilities"
       val inf = 1.0 / 0.0
       val nan = inf - inf

@@ -31,7 +31,7 @@ transition matrix `A` and emission matrix `B` as `Matrix.t` values.
 
 ## Status
 
-- 61 assertions, green on MLton and Poly/ML.
+- 67 assertions, green on MLton and Poly/ML.
 - Basis-library + vendored `sml-matrix` only; deterministic across compilers.
 - Vendors `sml-matrix` (Layout B) under
   `lib/github.com/sjqtentacles/sml-matrix/`, so the repo builds standalone.
@@ -39,9 +39,9 @@ transition matrix `A` and emission matrix `B` as `Matrix.t` values.
 ## Purity
 
 No FFI, no IO inside the library, no wall-clock, no ambient randomness, and no
-threads. The backward recursion and Viterbi run in **log-space**, and the forward
-recursion uses **per-step scaling** to avoid underflow, so the same model and observation
-sequence always produce the same answer across runs, machines, and compilers.
+threads. Viterbi runs in **log-space**; forward, backward and Baum-Welch
+work on reals with an **extended exponent**, so no state is lost to underflow
+however long the sequence. The same model and observation sequence always produce the same answer across runs, machines, and compilers.
 Baum-Welch uses a **fixed iteration count** for determinism — the test suite and
 the demo are byte-identical under MLton and Poly/ML. All returned quantities are
 `real`, so tests compare them through an explicit tolerance (`Support.approx`),
@@ -143,7 +143,7 @@ val baumWelch : t -> int list list -> { iters : int } -> t
   renormalised to sum to 1 and the scale factor recorded; the log-likelihood is
   the sum of the logs of those factors.
 - **Backward.** `beta_T(i) = 1`, then
-  `beta_t(i) = sum_j a_ij b_j(o_{t+1}) beta_{t+1}(j)`, run in log-space; the
+  `beta_t(i) = sum_j a_ij b_j(o_{t+1}) beta_{t+1}(j)`; the
   likelihood `sum_i pi_i b_i(o_1) beta_1(i)` is computed independently of
   forward and agrees with it.
 - **Viterbi (decoding).** The same recursion with `max` instead of `sum`, run
@@ -166,7 +166,7 @@ make example     # build + run examples/demo.sml
 make clean
 ```
 
-Both compilers run the same strict-TDD suite (61 assertions):
+Both compilers run the same strict-TDD suite (67 assertions):
 
 - **forward closed-form** — `P([0]) = 0.30` and `P([0,2]) = 0.0852` on the
   weather/umbrella HMM, compared with a tight tolerance (never string equality);

@@ -23,8 +23,8 @@
    Determinism and purity. Everything is built on Basis-library `int`/`real`
    values threaded through pure helpers and the deterministic `Matrix`
    structure: no FFI, no wall-clock, no ambient randomness, and no threads. All
-   evaluation runs in log-space (and Baum-Welch uses per-time scaling) so the
-   arithmetic is numerically stable and byte-identical under both MLton and
+   evaluation runs in log-space or on reals with an extended exponent, so
+   nothing underflows on long sequences and results are byte-identical under both MLton and
    Poly/ML for a fixed iteration count.
 
    Conventions:
