@@ -36,8 +36,10 @@
      raises `Hmm`.
    - `forward` and `backward` return *log* likelihoods (natural log). For a
      sequence of probability p they return ln p; exponentiate to recover p.
+     A sequence the model cannot emit has ln p = -inf (`Real.negInf`).
    - `viterbi` returns the most likely state path together with its joint
-     *log*-probability ln P(path, obs).
+     *log*-probability ln P(path, obs). When that is -inf no path is possible
+     and the path returned means nothing.
    - All returned quantities are `real`; callers comparing them in tests must
      use a tolerance, never string or structural equality on reals. *)
 
@@ -50,8 +52,8 @@ sig
 
   (* `make {numStates, numObs, init, trans, emit}` builds a model. `init` must
      have length numStates; `trans` must be numStates x numStates; `emit` must
-     be numStates x numObs. Every distribution must be nonnegative and sum to 1
-     within tolerance. Raises `Hmm` on any shape or normalization violation. *)
+     be numStates x numObs. Every distribution must be nonnegative, free of
+     NaN and sum to 1 within tolerance. Raises `Hmm` on any shape or normalization violation. *)
   val make : { numStates : int
              , numObs    : int
              , init      : real list

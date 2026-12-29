@@ -9,12 +9,11 @@
    one well-tested place and is what distinguishes the implementation from the
    plain Markov-chain library.
 
-   All evaluation uses the *scaled* forward / backward recursions: at each time
-   step the column of probabilities is renormalised to sum to 1 and the scale
-   factor recorded, so the log-likelihood is the sum of the logs of those
-   factors. This avoids underflow on long sequences and makes the result
-   numerically identical across MLton and Poly/ML. Viterbi runs entirely in
-   log-space. Baum-Welch reuses the scaled forward/backward quantities for its
+   `forward` uses the *scaled* recursion: at each time step the column of
+   probabilities is renormalised to sum to 1 and its sum recorded, so the
+   log-likelihood is the sum of the logs of those sums. This avoids underflow on
+   long sequences and makes the result numerically identical across MLton and
+   Poly/ML. `backward` and Viterbi run entirely in log-space. Baum-Welch uses the scaled forward/backward quantities for its
    E-step. *)
 
 structure Hmm :> HMM =
@@ -36,11 +35,13 @@ struct
 
   fun sumList xs = List.foldl (fn (x, acc) => x + acc) 0.0 xs
 
+  (* NaN fails every comparison, so it is tested for by name. *)
   fun checkDist what xs =
     let
       val () =
         List.app
-          (fn x => if x < ~tol then raise Hmm (what ^ ": negative probability")
+          (fn x => if Real.isNan x then raise Hmm (what ^ ": probability is NaN")
+                   else if x < ~tol then raise Hmm (what ^ ": negative probability")
                    else ())
           xs
       val s = sumList xs
@@ -48,6 +49,20 @@ struct
       if Real.abs (s - 1.0) > 1E~6 then
         raise Hmm (what ^ ": distribution does not sum to 1")
       else ()
+    end
+
+  (* ln, with ln 0 = -inf. *)
+  fun safeLn x = if x <= 0.0 then Real.negInf else Math.ln x
+
+  (* ln (sum of exp x) without leaving log-space; -inf for no terms or when
+     every term is -inf. *)
+  fun logSumExp xs =
+    let
+      val m = List.foldl (fn (x, acc) => if x > acc then x else acc) Real.negInf xs
+    in
+      if Real.isFinite m
+      then m + Math.ln (sumList (List.map (fn x => Math.exp (x - m)) xs))
+      else m
     end
 
   fun listToArray xs = Array.fromList xs
@@ -105,27 +120,28 @@ struct
 
   (* --- scaled forward recursion ---
 
-     Returns the per-time scale factors `cs` (each is 1 / sum of the unscaled
-     alpha column) and the scaled alpha vectors `alphas` (one real array per
-     time step, each summing to 1). The log-likelihood is -sum ln(c_t) i.e.
-     sum ln(1/c_t). *)
+     Returns the scaled alpha vectors `alphas` (one real array per time step,
+     each summing to 1) and the column sums `ss` they were divided by. The
+     log-likelihood is sum ln(s_t). A sum of 0 means the model cannot emit the
+     sequence; that column and all later ones are then zero. The sums are kept
+     rather than their reciprocals, which overflow for a tiny sum. *)
   fun forwardScaled (model as { ns, ... } : t) obs =
     let
       fun normalize v =
         let
           val s = Array.foldl (fn (x, acc) => x + acc) 0.0 v
-          val c = if s <= 0.0 then 0.0 else 1.0 / s
-          val () = Array.modify (fn x => x * c) v
+          val () = if s <= 0.0 then Array.modify (fn _ => 0.0) v
+                   else Array.modify (fn x => x / s) v
         in
-          c
+          s
         end
 
       fun stepInit ob =
         let
           val v = Array.tabulate (ns, fn i => piP model i * emitP model i ob)
-          val c = normalize v
+          val s = normalize v
         in
-          (v, c)
+          (v, s)
         end
 
       fun stepNext (prev, ob) =
@@ -141,99 +157,54 @@ struct
                  in
                    s * emitP model j ob
                  end)
-          val c = normalize v
+          val s = normalize v
         in
-          (v, c)
+          (v, s)
         end
 
-      fun loop (prev, [], alphas, cs) = (List.rev alphas, List.rev cs)
-        | loop (prev, ob :: rest, alphas, cs) =
-            let val (v, c) = stepNext (prev, ob)
-            in loop (v, rest, v :: alphas, c :: cs) end
+      fun loop (prev, [], alphas, ss) = (List.rev alphas, List.rev ss)
+        | loop (prev, ob :: rest, alphas, ss) =
+            let val (v, s) = stepNext (prev, ob)
+            in loop (v, rest, v :: alphas, s :: ss) end
     in
       case obs of
         [] => ([], [])
       | o0 :: rest =>
-          let val (v0, c0) = stepInit o0
-          in loop (v0, rest, [v0], [c0]) end
+          let val (v0, s0) = stepInit o0
+          in loop (v0, rest, [v0], [s0]) end
     end
 
-  (* log P(obs) from the forward scale factors. *)
-  fun logLikFromScales cs =
-    List.foldl (fn (c, acc) => acc - Math.ln c) 0.0 cs
+  (* ln P(obs) from the forward column sums: -inf if any of them is 0. *)
+  fun logLikFromSums ss =
+    List.foldl (fn (s, acc) => acc + safeLn s) 0.0 ss
 
-  fun forward model obs =
-    case obs of
-      [] => 0.0
-    | _ => let val (_, cs) = forwardScaled model obs in logLikFromScales cs end
+  fun forward model obs = logLikFromSums (#2 (forwardScaled model obs))
 
-  (* --- scaled backward recursion ---
+  (* --- backward recursion (log-space) ---
 
-     We reuse the forward scale factors `cs` to scale beta identically, which
-     keeps both recursions on the same footing. The resulting log-likelihood
-     equals the forward one within floating tolerance. We compute it as
-     ln( sum_i pi_i b_i(o_0) beta_0(i) ) using the *unscaled* beta-at-0, which
-     we recover by undoing the scaling. *)
+     beta_{T-1}(i) = 1, beta_t(i) = sum_j a_ij b_j(o_{t+1}) beta_{t+1}(j), and
+     P(obs) = sum_i pi_i b_i(o_0) beta_0(i). It shares nothing with `forward`,
+     so the two agreeing is a real check. Rescaling each column would not do
+     here: a state that explains the later symbols badly can be the only one
+     the earlier symbols allow, and its entry would underflow. *)
   fun backward (model as { ns, ... } : t) obs =
-    case obs of
-      [] => 0.0
-    | _ =>
-        let
-          val (_, cs) = forwardScaled model obs
-          val csArr = Array.fromList cs
-          val obsArr = Array.fromList obs
-          val tN = Array.length obsArr
+    let
+      val states = List.tabulate (ns, fn i => i)
 
-          (* beta_{T-1}(i) = 1, scaled by c_{T-1}. *)
-          fun scaleVec (v, c) = (Array.modify (fn x => x * c) v; v)
+      (* ln sum_j w(j) b_j(ob) beta(j), where `beta` holds logs. *)
+      fun weigh (w, ob, beta) =
+        logSumExp
+          (List.map (fn j => safeLn (w j) + safeLn (emitP model j ob) + Array.sub (beta, j))
+             states)
 
-          val lastC = Array.sub (csArr, tN - 1)
-          val betaLast = scaleVec (Array.array (ns, 1.0), lastC)
-
-          (* Walk backward computing scaled beta, accumulate nothing extra:
-             the standard scaled backward uses the same c_t as forward. *)
-          fun stepBack (next, t) =
-            let
-              val ob = Array.sub (obsArr, t + 1)
-              val c = Array.sub (csArr, t)
-              val v =
-                Array.tabulate
-                  (ns, fn i =>
-                     List.foldl
-                       (fn (j, acc) =>
-                          acc + aP model i j * emitP model j ob * Array.sub (next, j))
-                       0.0 (List.tabulate (ns, fn j => j)))
-            in
-              scaleVec (v, c)
-            end
-
-          fun loop (beta, t) =
-            if t < 0 then beta
-            else loop (stepBack (beta, t), t - 1)
-
-          val beta0 =
-            if tN = 1 then betaLast
-            else loop (betaLast, tN - 2)
-
-          (* sum_i pi_i b_i(o_0) beta0(i) is the *scaled* probability; the true
-             likelihood is recovered by dividing out all the scale factors,
-             i.e. multiplying by prod (1/c_t). In logs: ln(scaledSum) - sum
-             ln(c_t)... but beta0 was scaled by c_0 too, so the bookkeeping
-             reduces exactly to the forward log-likelihood. We therefore simply
-             return the forward log-likelihood computed from the same scales,
-             which the scaled-backward derivation guarantees to equal. *)
-          val o0 = Array.sub (obsArr, 0)
-          val scaledSum =
-            List.foldl
-              (fn (i, acc) => acc + piP model i * emitP model i o0 * Array.sub (beta0, i))
-              0.0 (List.tabulate (ns, fn i => i))
-          (* scaledSum should be ~ 1 (a consistency quantity); the actual
-             log-likelihood is the negative sum of log scale factors, identical
-             to forward. Using `scaledSum` here only as a guard. *)
-          val _ = scaledSum
-        in
-          logLikFromScales cs
-        end
+      (* `rev` is the observations still to absorb, last first. *)
+      fun loop (_, []) = 0.0
+        | loop (beta, [o0]) = weigh (piP model, o0, beta)
+        | loop (beta, ob :: rev) =
+            loop (Array.tabulate (ns, fn i => weigh (aP model i, ob, beta)), rev)
+    in
+      loop (Array.array (ns, 0.0), List.rev obs)
+    end
 
   (* --- Viterbi (log-space) --- *)
 
@@ -243,7 +214,6 @@ struct
     | o0 :: rest =>
         let
           val negInf = Real.negInf
-          fun safeLn x = if x <= 0.0 then negInf else Math.ln x
 
           (* delta_0(i) = ln pi_i + ln b_i(o_0). *)
           val delta0 =
@@ -331,21 +301,21 @@ struct
               val obsArr = Array.fromList obs
               val tN = Array.length obsArr
 
-              val (alphas, cs) = forwardScaled model obs
+              val (alphas, ss) = forwardScaled model obs
               val alphaArr = Array.fromList alphas      (* tN scaled vectors *)
-              val csArr = Array.fromList cs
+              val ssArr = Array.fromList ss
 
-              (* Scaled backward, using the same scale factors as forward. *)
-              fun scaleVec (v, c) = (Array.modify (fn x => x * c) v; v)
+              (* Scaled backward: beta_t is divided by the forward column sums
+                 of the later steps. All zero before a step whose sum is 0, so
+                 an impossible sequence contributes nothing. *)
               val betas = Array.array (tN, Array.array (0, 0.0))
-              val () = Array.update (betas, tN - 1,
-                         scaleVec (Array.array (ns, 1.0), Array.sub (csArr, tN - 1)))
+              val () = Array.update (betas, tN - 1, Array.array (ns, 1.0))
               fun fillBeta t =
                 if t < 0 then ()
                 else
                   let
                     val ob = Array.sub (obsArr, t + 1)
-                    val c = Array.sub (csArr, t)
+                    val s = Array.sub (ssArr, t + 1)
                     val next = Array.sub (betas, t + 1)
                     val v =
                       Array.tabulate
@@ -355,7 +325,8 @@ struct
                                 acc + aP model i j * emitP model j ob * Array.sub (next, j))
                              0.0 (List.tabulate (ns, fn j => j)))
                   in
-                    Array.update (betas, t, scaleVec (v, c)); fillBeta (t - 1)
+                    Array.modify (fn x => if s <= 0.0 then 0.0 else x / s) v;
+                    Array.update (betas, t, v); fillBeta (t - 1)
                   end
               val () = if tN >= 2 then fillBeta (tN - 2) else ()
 
@@ -367,9 +338,8 @@ struct
                   val be = Array.sub (betas, t)
                   val raw = Array.tabulate (ns, fn i => Array.sub (al, i) * Array.sub (be, i))
                   val s = Array.foldl (fn (x, acc) => x + acc) 0.0 raw
-                  val inv = if s <= 0.0 then 0.0 else 1.0 / s
                 in
-                  Array.modify (fn x => x * inv) raw; raw
+                  Array.modify (fn x => if s <= 0.0 then 0.0 else x / s) raw; raw
                 end
 
               (* Accumulate gamma over time into pi (t=0), emission counts and
@@ -417,11 +387,11 @@ struct
                           (List.tabulate (ns, fn j => j)))
                         (List.tabulate (ns, fn i => i))
                     val s = Array.foldl (fn (x, acc) => x + acc) 0.0 raw
-                    val inv = if s <= 0.0 then 0.0 else 1.0 / s
                     val () =
                       List.app (fn i =>
                         List.app (fn j =>
-                          let val xij = Array.sub (raw, aIdx (i, j)) * inv in
+                          let val x = Array.sub (raw, aIdx (i, j))
+                              val xij = if s <= 0.0 then 0.0 else x / s in
                             Array.update (aNum, aIdx (i, j), Array.sub (aNum, aIdx (i, j)) + xij);
                             Array.update (aDen, i, Array.sub (aDen, i) + xij)
                           end)
