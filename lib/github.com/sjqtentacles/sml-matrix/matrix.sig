@@ -17,10 +17,16 @@
      incompatible inner dimensions, decomposing a non-square matrix) raise
      `Dim` with a human-readable message.
    - `solve` and `inv` raise `Singular` when the matrix has no inverse (a zero
-     pivot is encountered during elimination, within tolerance).
+     pivot is encountered during elimination, within rounding error).
+     Singularity is judged relative to the size of the matrix, so scaling a
+     system up or down does not change the verdict. With u = dimension *
+     machine epsilon, a pivot counts as zero when it is at most 100 * u times
+     the largest entry of its column, each row first being divided by its own
+     largest entry (`solve`, `inv`), 100 * u times its diagonal entry
+     (`cholesky`), or u times its column's norm (`qr`, `lstsq`).
    - Real comparisons are the caller's concern; tests use an absolute
-     tolerance. `eps` exposes the tolerance used internally for pivoting and
-     singularity detection. *)
+     tolerance. `eps` exposes the relative tolerance of the iterative routines
+     (`svd`, `eigSym`) and of the rank cut-off (`rank`, `cond`, `pinv`). *)
 
 signature MATRIX =
 sig
@@ -29,7 +35,7 @@ sig
   exception Dim of string
   exception Singular
 
-  (* Tolerance used for pivot / singularity decisions. *)
+  (* Relative tolerance for Jacobi convergence and numerical rank. *)
   val eps : real
 
   (* --- construction --- *)
@@ -104,7 +110,8 @@ sig
   (* Sum of the diagonal of a square matrix. Raises Dim if not square. *)
   val trace : t -> real
 
-  (* Maximum absolute column sum (the induced 1-norm). *)
+  (* Maximum absolute column sum (the induced 1-norm). This and normInf are
+     NaN if any entry is NaN. *)
   val norm1 : t -> real
   (* Maximum absolute row sum (the induced infinity-norm). *)
   val normInf : t -> real
@@ -127,7 +134,7 @@ sig
 
   (* Singular value decomposition via one-sided Jacobi rotations. For an m x n
      matrix and k = min (m, n), returns {u, s, vt} where u is m x k with
-     orthonormal columns, s is a length-k array of singular values in
+     orthonormal columns (also when A is rank-deficient), s is a length-k array of singular values in
      descending order, and vt is the k x n matrix Vᵀ, so that
      A = u * diag(s) * vt. *)
   val svd : t -> {u : t, s : real array, vt : t}

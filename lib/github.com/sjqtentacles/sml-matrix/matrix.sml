@@ -11,6 +11,18 @@ struct
 
   val eps = 1E~9
 
+  (* Double-precision machine epsilon, 2^~52. *)
+  val macheps = 1.0 / 4503599627370496.0
+
+  (* Size of the rounding error left in a dimension-n reduction of data of
+     magnitude `scale`. *)
+  fun roundoff (n, scale) = Real.fromInt n * macheps * scale
+
+  (* Largest LU or Cholesky pivot attributed to rounding error alone. Earlier
+     small pivots amplify the error, so about 3% of small singular integer
+     matrices leave a pivot above `roundoff` itself; the factor covers them. *)
+  fun pivotTol (n, scale) = 100.0 * roundoff (n, scale)
+
   (* A matrix is its row count, column count, and a row-major data array. *)
   type t = {r : int, c : int, a : real array}
 
@@ -206,7 +218,10 @@ struct
             val () = swapRows (k, pivot k)
             val pivv = get (k, k)
           in
-            if Real.abs pivv <= eps then eliminate (k + 1)
+            (* An exactly zero pivot means the column is already eliminated.
+               Any other pivot, however small, must be used: skipping it would
+               leave unscaled entries where L is stored. *)
+            if Real.== (pivv, 0.0) then eliminate (k + 1)
             else
               let
                 fun rowloop i =
@@ -261,16 +276,37 @@ struct
       sign * prod (0, 1.0)
     end
 
+  (* `factor`, raising Singular if a pivot is zero to within rounding error.
+     Each row is measured relative to its own largest entry, and the pivot
+     relative to the largest such value in its column, so that scaling rows or
+     columns does not make a regular matrix look singular. *)
+  fun factorNonsingular (m : t) =
+    let
+      val f as {n, a, perm, ...} = factor m
+      fun largest g =
+        let
+          fun go (i, best) =
+            if i >= n then best else go (i + 1, Real.max (best, g i))
+        in
+          go (0, 0.0)
+        end
+      val rowMax =
+        Array.tabulate (n, fn i => largest (fn j => Real.abs (sub (m, i, j))))
+      fun relative (i, x) = Real.abs x / Array.sub (rowMax, i)
+      fun check j =
+        if j >= n then f
+        else if relative (Array.sub (perm, j), Array.sub (a, idx (n, j, j)))
+                <= pivotTol (n, largest (fn i => relative (i, sub (m, i, j))))
+        then raise Singular
+        else check (j + 1)
+    in
+      if Array.exists (fn x => x <= 0.0) rowMax then raise Singular
+      else check 0
+    end
+
   (* Solve using a precomputed factorisation against a single right-hand side. *)
   fun solveFactored ({n, a, perm, ...}, b : real array) =
     let
-      val () =
-        List.app
-          (fn i =>
-             if Real.abs (Array.sub (a, idx (n, i, i))) <= eps then
-               raise Singular
-             else ())
-          (List.tabulate (n, fn i => i))
       (* Permute b: y[i] starts as b[perm[i]]. *)
       val y = Array.tabulate (n, fn i => Array.sub (b, Array.sub (perm, i)))
       (* Forward substitution: L y = Pb, unit lower diagonal. *)
@@ -310,7 +346,7 @@ struct
           raise Dim ("solve: rhs length " ^ Int.toString (List.length b) ^
                      " <> matrix size " ^ Int.toString n)
         else ()
-      val f = factor m
+      val f = factorNonsingular m
       val bv = Array.fromList b
       val x = solveFactored (f, bv)
     in
@@ -320,7 +356,7 @@ struct
   fun inv (m : t) =
     let
       val n = requireSquare "inv" m
-      val f = factor m
+      val f = factorNonsingular m
       val out = zeros (n, n)
       val () =
         List.app
@@ -385,12 +421,13 @@ struct
         else
           let
             val () = initCol j
+            val tol = roundoff (mm, norm j)
             (* Two passes of orthogonalisation against columns 0..j-1. *)
             val cols' = List.tabulate (j, fn k => k)
             val () = List.app (fn k => project (j, k)) cols'
             val () = List.app (fn k => project (j, k)) cols'
             val nj = norm j
-            val () = if nj <= eps then raise Singular else ()
+            val () = if nj <= tol then raise Singular else ()
             val () = update (R, j, j, nj)
             val () =
               List.app (fn i => update (Q, i, j, sub (Q, i, j) / nj))
@@ -412,6 +449,9 @@ struct
       acc (0, 0.0)
     end
 
+  (* Real.max drops a NaN argument; this keeps it. *)
+  fun maxOrNan (x, y) = if Real.isNan x orelse x >= y then x else y
+
   fun norm1 (m : t) =
     let
       val r = rows m and c = cols m
@@ -420,7 +460,7 @@ struct
                              else acc (i + 1, s + Real.abs (sub (m, i, j)))
         in acc (0, 0.0) end
       fun loop (j, best) = if j >= c then best
-                           else loop (j + 1, Real.max (best, colSum j))
+                           else loop (j + 1, maxOrNan (best, colSum j))
     in
       loop (0, 0.0)
     end
@@ -433,7 +473,7 @@ struct
                              else acc (j + 1, s + Real.abs (sub (m, i, j)))
         in acc (0, 0.0) end
       fun loop (i, best) = if i >= r then best
-                           else loop (i + 1, Real.max (best, rowSum i))
+                           else loop (i + 1, maxOrNan (best, rowSum i))
     in
       loop (0, 0.0)
     end
@@ -460,8 +500,9 @@ struct
             fun dacc (k, s) =
               if k >= j then s
               else dacc (k + 1, s + sub (L, j, k) * sub (L, j, k))
-            val d = sub (m, j, j) - dacc (0, 0.0)
-            val () = if d <= eps then raise Singular else ()
+            val ajj = sub (m, j, j)
+            val d = ajj - dacc (0, 0.0)
+            val () = if d <= pivotTol (n, Real.abs ajj) then raise Singular else ()
             val ljj = Math.sqrt d
             val () = update (L, j, j, ljj)
             fun row i =
@@ -528,6 +569,48 @@ struct
 
   val jacobiSweeps = 100
 
+  (* Set column j of the m-row matrix U to a unit vector orthogonal to columns
+     0..j-1, which must be orthonormal, with j < m. Unit vectors e_0, e_1, ...
+     are orthogonalised in turn (two passes) until one keeps a fair share of
+     its length: the squared remainders of all m of them sum to m - j >= 1, so
+     some e_i keeps at least 1/m. *)
+  fun completeColumn (U : t, m, j) =
+    let
+      fun project k =
+        if k >= j then ()
+        else
+          let
+            val d = colDot (U, m, j, k)
+            fun go i =
+              if i >= m then ()
+              else (update (U, i, j, sub (U, i, j) - d * sub (U, i, k));
+                    go (i + 1))
+          in
+            go 0; project (k + 1)
+          end
+      fun fill f = List.app (fn i => update (U, i, j, f i))
+                     (List.tabulate (m, fn i => i))
+      fun try e =
+        if e >= m then fill (fn _ => 0.0)   (* only if U holds NaNs *)
+        else
+          let
+            val () = fill (fn i => if i = e then 1.0 else 0.0)
+            val () = project 0
+            val sq = colDot (U, m, j, j)
+          in
+            if sq > 0.3 / Real.fromInt m then
+              let
+                val () = project 0
+                val len = Math.sqrt (colDot (U, m, j, j))
+              in
+                fill (fn i => sub (U, i, j) / len)
+              end
+            else try (e + 1)
+          end
+    in
+      try 0
+    end
+
   (* Operates on an m x n matrix with m >= n. Returns (U, s, V) where U is
      m x n with orthonormal columns, s the length-n singular values in
      descending order, and V the n x n right factor, so A = U diag(s) Vᵀ. *)
@@ -548,8 +631,10 @@ struct
                 val beta = colDot (W, m, q, q)
                 val gamma = colDot (W, m, p, q)
               in
-                (if Real.abs gamma > eps * Math.sqrt (alpha * beta)
-                    andalso alpha * beta > 0.0
+                (* Separate square roots: alpha * beta can under- or overflow. *)
+                (if alpha > 0.0 andalso beta > 0.0
+                    andalso Real.abs gamma
+                            > eps * Math.sqrt alpha * Math.sqrt beta
                  then
                    let
                      val tau = (beta - alpha) / (2.0 * gamma)
@@ -586,11 +671,15 @@ struct
                val src = Array.sub (ord, j)
                val sj = Array.sub (sRaw, src)
              in
-               List.app
-                 (fn i =>
-                    (update (U, i, j,
-                       if sj > 0.0 then sub (W, i, src) / sj else 0.0)))
-                 (List.tabulate (m, fn i => i));
+               (* Zero singular values sort last, so columns 0..j-1 of U are
+                  already in place when one needs completing. A column under
+                  1E~140 of the largest is treated alike: the rotation angle
+                  underflows there, so it may still be parallel to another. *)
+               if sj > 1E~140 * Array.sub (s, 0) then
+                 List.app
+                   (fn i => update (U, i, j, sub (W, i, src) / sj))
+                   (List.tabulate (m, fn i => i))
+               else completeColumn (U, m, j);
                List.app
                  (fn i => update (Vs, i, j, sub (V, i, src)))
                  (List.tabulate (n, fn i => i))
@@ -810,7 +899,6 @@ struct
               if j >= nn then s
               else acc (j + 1, s + sub (r, i, j) * Array.sub (x, j))
             val rii = sub (r, i, i)
-            val () = if Real.abs rii <= eps then raise Singular else ()
           in
             Array.update (x, i, (Array.sub (y, i) - acc (i + 1, 0.0)) / rii);
             back (i - 1)

@@ -31,7 +31,7 @@ transition matrix `A` and emission matrix `B` as `Matrix.t` values.
 
 ## Status
 
-- 37 assertions, green on MLton and Poly/ML.
+- 67 assertions, green on MLton and Poly/ML.
 - Basis-library + vendored `sml-matrix` only; deterministic across compilers.
 - Vendors `sml-matrix` (Layout B) under
   `lib/github.com/sjqtentacles/sml-matrix/`, so the repo builds standalone.
@@ -39,9 +39,9 @@ transition matrix `A` and emission matrix `B` as `Matrix.t` values.
 ## Purity
 
 No FFI, no IO inside the library, no wall-clock, no ambient randomness, and no
-threads. Evaluation runs in **log-space**, and the forward/backward recursions
-use **per-step scaling** to avoid underflow, so the same model and observation
-sequence always produce the same answer across runs, machines, and compilers.
+threads. Viterbi runs in **log-space**; forward, backward and Baum-Welch
+work on reals with an **extended exponent**, so no state is lost to underflow
+however long the sequence. The same model and observation sequence always produce the same answer across runs, machines, and compilers.
 Baum-Welch uses a **fixed iteration count** for determinism — the test suite and
 the demo are byte-identical under MLton and Poly/ML. All returned quantities are
 `real`, so tests compare them through an explicit tolerance (`Support.approx`),
@@ -121,13 +121,16 @@ val baumWelch : t -> int list list -> { iters : int } -> t
 - **States and symbols** are 0-indexed: states `0 .. numStates-1`, observation
   symbols `0 .. numObs-1`.
 - **`make`** validates shapes and that `pi`, every row of `A`, and every row of
-  `B` are nonnegative distributions summing to 1 (within tolerance); it raises
+  `B` are nonnegative distributions, free of NaN, summing to 1 (within tolerance); it raises
   `Hmm` otherwise.
 - **`forward` / `backward`** return the *natural-log* likelihood
   `ln P(obs | model)`. They agree on the total likelihood within tolerance. The
-  empty sequence has likelihood 1, so both return `0.0`.
+  empty sequence has likelihood 1, so both return `0.0`; a sequence the model
+  cannot emit gives `-inf`.
 - **`viterbi`** returns the most likely hidden-state path together with its
   joint log-probability `ln P(path, obs)`. The empty sequence yields `([], 0.0)`.
+  If the log-probability is `-inf`, no path is possible and the path returned
+  means nothing.
 - **`baumWelch`** runs `iters` EM passes; the training data log-likelihood is
   non-decreasing across passes, the re-estimated model stays a valid (row-
   normalized) HMM, and the result is deterministic for a fixed `iters`
@@ -140,8 +143,9 @@ val baumWelch : t -> int list list -> { iters : int } -> t
   renormalised to sum to 1 and the scale factor recorded; the log-likelihood is
   the sum of the logs of those factors.
 - **Backward.** `beta_T(i) = 1`, then
-  `beta_t(i) = sum_j a_ij b_j(o_{t+1}) beta_{t+1}(j)`, scaled with the same
-  per-step factors; it reconstructs the same total likelihood as forward.
+  `beta_t(i) = sum_j a_ij b_j(o_{t+1}) beta_{t+1}(j)`; the
+  likelihood `sum_i pi_i b_i(o_1) beta_1(i)` is computed independently of
+  forward and agrees with it.
 - **Viterbi (decoding).** The same recursion with `max` instead of `sum`, run
   entirely in log-space (`delta_t(j) = max_i (delta_{t-1}(i) + ln a_ij) +
   ln b_j(o_t)`), with backpointers for the optimal path.
@@ -162,7 +166,7 @@ make example     # build + run examples/demo.sml
 make clean
 ```
 
-Both compilers run the same strict-TDD suite (37 assertions):
+Both compilers run the same strict-TDD suite (67 assertions):
 
 - **forward closed-form** — `P([0]) = 0.30` and `P([0,2]) = 0.0852` on the
   weather/umbrella HMM, compared with a tight tolerance (never string equality);
